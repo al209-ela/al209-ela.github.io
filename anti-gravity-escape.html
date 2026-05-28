@@ -1,0 +1,2313 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>反重力逃生 Anti-Gravity Escape</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a1a;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    border: 2px solid #1a3a5c;
+    border-radius: 4px;
+    box-shadow: 0 0 40px rgba(0, 150, 255, 0.15);
+  }
+  #error-bar {
+    display: none;
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    background: #cc2222;
+    color: #fff;
+    padding: 10px 16px;
+    font: 13px/1.5 'Microsoft YaHei', monospace;
+    z-index: 9999;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+</style>
+</head>
+<body>
+<div id="error-bar"></div>
+<canvas id="game"></canvas>
+<script>
+// ── Safe localStorage wrapper ──
+const safeStorage = {
+  _mem: {},
+  getItem(key) {
+    try { return localStorage.getItem(key); }
+    catch (e) { return this._mem[key] || null; }
+  },
+  setItem(key, value) {
+    try { safeStorage.setItem(key, value); }
+    catch (e) { this._mem[key] = value; }
+  },
+};
+
+// ── Global error handler ──
+window.onerror = function(msg, url, line, col, err) {
+  var bar = document.getElementById('error-bar');
+  if (bar) {
+    bar.style.display = 'block';
+    bar.textContent = 'JS Error: ' + msg + ' (line ' + line + ')';
+  }
+  return false;
+};
+
+// ── Main init (deferred) ──
+function initGame() {
+const canvas = document.getElementById('game');
+if (!canvas) return;
+const ctx = canvas.getContext('2d');
+
+const W = 480;
+const H = 720;
+canvas.width = W;
+canvas.height = H;
+
+// ── Game state ──
+const STATE = { MENU: 0, PLAYING: 1, WIN: 2, LOSE: 3 };
+let state = STATE.MENU;
+
+// ── Player ──
+const player = {
+  x: W / 2, y: H - 80, w: 40, h: 50,
+  vx: 0, maxVx: 5, accel: 0.5, friction: 0.92,
+  hp: 100, maxHp: 100,
+};
+
+// ── Abyss ──
+let abyssY = H;        // top edge of the abyss (rises upward = smaller Y)
+let abyssSpeed = 0.196;
+let baseAbyssSpeed = 0.196;
+let fragsCollected = 0;
+let level = 1;
+let levelUpTimer = 0;
+
+// ── Energy freeze ──
+let freezeTimer = 0;
+let energyConsumedThisOverload = 0;
+
+// ── Stun (vent) ──
+let stunTimer = 0;
+
+// ── Pulse warning ──
+let pulseWarningActive = false;
+let pulseWarningTimer = 0;
+let pulseWarningCooldown = 8 + Math.random() * 7;
+let pulseChargeActive = false;
+let pulseChargeTimer = 0;
+let pulseLockoutTimer = 0;
+
+// ── Reverse storm ──
+let stormPhase = 'cooldown';
+let stormTimer = 2;
+let stormDirection = 1;
+
+// ── Gravity vortex (level 3) ──
+let vortices = [];
+let vortexSpawnTimer = 0;
+let vortexPhase = 'gap';
+
+// ── Mirror abyss (level 4+) ──
+let mirrorAbyssY = 0;  // bottom edge of top abyss, grows downward from top
+let dynamicEscapeY = 0;
+let escapeLineVisible = false;
+
+// ── Escape line ──
+const escapeY = H * 0.2;  // 20% from top
+
+// ── Collectibles ──
+let fragments = [];
+let debris = [];
+
+// ── Jellyfish (World 2 Level 2) ──
+let jellyfish = [];
+let jellyfishSpawnTimer = 0;
+const JELLYFISH_MAX = 6;
+const JELLYFISH_SPAWN_INTERVAL = 1.5;
+const JELLYFISH_SPEED = 60; // px/sec
+
+// ── Hydrothermal vents (World 2 Level 3) ──
+let vents = [];
+let ventSpawnTimer = 0;
+
+// ── Deep current (World 2 Level 4) ──
+let currentPhase = 'cooldown'; // 'cooldown' → 'warning' → 'active'
+let currentTimer = 10;         // starts at 10s cooldown
+let currentForceActive = false;
+
+// ── Pulse mode (World 2 Level 5) ──
+let pulsePhase = 'transition'; // 'transition','slow','pause1','fast','pause2'
+let pulseTimer = 2;            // starts with 2s normal-speed transition
+
+// ── Scoring ──
+let score = 0;
+let highScore = parseInt(safeStorage.getItem('agHighScore')) || 0;
+let isNewRecord = false;
+let energy = 0;
+const energyMax = 100;
+
+// ── World selection ──
+let currentWorld = 1;
+let world2Unlocked = safeStorage.getItem('agWorld2Unlocked') === 'true';
+let transition = 'none'; // 'none','fadeOut','worldTitle','fadeIn','backFadeOut','backFadeIn','ending'
+let transitionTimer = 0;
+let endingTimer = 0;
+let gameOverReturnTimer = 0;
+let mouseX = W / 2, mouseY = H / 2;
+
+// ── Overload ──
+let overloadActive = false;
+
+// ── Particles ──
+let particles = [];
+
+// ── Screen shake ──
+let shakeX = 0, shakeY = 0, shakeDur = 0;
+
+// ── Stars background ──
+let stars = [];
+for (let i = 0; i < 80; i++) {
+  stars.push({
+    x: Math.random() * W,
+    y: Math.random() * H,
+    r: Math.random() * 1.5 + 0.5,
+    speed: Math.random() * 0.4 + 0.1,
+    twinkle: Math.random() * Math.PI * 2,
+  });
+}
+
+// ── Bubbles (World 2) ──
+let bubbles = [];
+for (let i = 0; i < 40; i++) {
+  bubbles.push({
+    x: Math.random() * W,
+    y: Math.random() * H,
+    r: Math.random() * 2 + 0.5,
+    speed: Math.random() * 0.3 + 0.1,
+    wobble: Math.random() * Math.PI * 2,
+    alpha: Math.random() * 0.3 + 0.1,
+  });
+}
+
+// ── Input ──
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (state === STATE.PLAYING && energy >= 20 && !overloadActive && stunTimer <= 0) {
+      activateOverload();
+    }
+  }
+  if (e.code === 'KeyR' && (state === STATE.WIN || state === STATE.LOSE)) {
+    returnToMenu();
+  }
+  if (e.code === 'Enter' && state === STATE.MENU && transition === 'none') {
+    startGame(currentWorld);
+  }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+canvas.addEventListener('click', () => {
+  if (transition !== 'none') return;
+  if (state === STATE.MENU) handleMenuClick(mouseX, mouseY);
+  if (state === STATE.WIN || state === STATE.LOSE) returnToMenu();
+});
+
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  mouseX = (e.clientX - rect.left) * scaleX;
+  mouseY = (e.clientY - rect.top) * scaleY;
+});
+
+// ── Menu click handler ──
+function handleMenuClick(mx, my) {
+  // World 1 button
+  const btn1X = W / 2 - 120, btn1Y = H / 2 + 10, btnW = 240, btnH = 50;
+  if (mx >= btn1X && mx <= btn1X + btnW && my >= btn1Y && my <= btn1Y + btnH) {
+    currentWorld = 1;
+    startTransition();
+  }
+  // World 2 button
+  const btn2Y = H / 2 + 80;
+  if (mx >= btn1X && mx <= btn1X + btnW && my >= btn2Y && my <= btn2Y + btnH) {
+    if (world2Unlocked) {
+      currentWorld = 2;
+      startTransition();
+    }
+  }
+}
+
+function startTransition() {
+  transition = 'fadeOut';
+  transitionTimer = 0.5;
+}
+
+function returnToMenu() {
+  state = STATE.MENU;
+  transition = 'backFadeIn';
+  transitionTimer = 0.5;
+  gameOverReturnTimer = 0;
+}
+
+// ── Helpers ──
+function spawnFragment() {
+  const side = Math.random() < 0.5 ? 'left' : 'right';
+  const margin = 60;
+  const x = side === 'left' ? margin + Math.random() * 60 : W - margin - Math.random() * 60;
+  fragments.push({
+    x, y: -20,
+    vx: (Math.random() - 0.5) * 0.6,
+    vy: 1.2 + Math.random() * 1.0,
+    r: 7,
+    pulse: Math.random() * Math.PI * 2,
+  });
+}
+
+function spawnDebris() {
+  const x = 30 + Math.random() * (W - 60);
+  debris.push({
+    x, y: -20,
+    vx: (Math.random() - 0.5) * 1.2,
+    vy: 1.5 + Math.random() * 1.5,
+    r: 10 + Math.random() * 8,
+    rot: Math.random() * Math.PI * 2,
+    rotSpeed: (Math.random() - 0.5) * 0.1,
+    verts: Math.floor(Math.random() * 3) + 4, // 4-6 sided
+  });
+}
+
+function spawnVortices() {
+  vortices = [];
+  for (let i = 0; i < 2; i++) {
+    vortices.push({
+      x: 80 + Math.random() * (W - 160),
+      y: 100 + Math.random() * (H - 200),
+      r: 40,
+      angle: Math.random() * Math.PI * 2,
+      rotSpeed: 0.02 + Math.random() * 0.03,
+    });
+  }
+}
+
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x, y,
+      vx: (Math.random() - 0.5) * 4,
+      vy: (Math.random() - 0.5) * 4 - 2,
+      life: 30 + Math.random() * 20,
+      maxLife: 50,
+      color,
+      r: 1.5 + Math.random() * 2.5,
+    });
+  }
+}
+
+function activateOverload() {
+  overloadActive = true;
+  energyConsumedThisOverload = 0;
+  spawnParticles(player.x, player.y, '#ffdd00', 30);
+  shakeDur = 10;
+}
+
+function checkHighScore() {
+  if (score > highScore) {
+    highScore = score;
+    isNewRecord = true;
+    safeStorage.setItem('agHighScore', highScore);
+  } else {
+    isNewRecord = false;
+  }
+}
+
+// ── Game logic ──
+function clamp(v, min, max) { return v < min ? min : v > max ? max : v; }
+
+function update() {
+  // ── Transition handling ──
+  if (transition !== 'none') {
+    transitionTimer -= 1 / 60;
+    if (transition === 'fadeOut' && transitionTimer <= 0) {
+      transition = 'worldTitle';
+      transitionTimer = 1.5;
+      startGame(currentWorld);
+    } else if (transition === 'worldTitle' && transitionTimer <= 0) {
+      transition = 'fadeIn';
+      transitionTimer = 0.5;
+    } else if (transition === 'fadeIn' && transitionTimer <= 0) {
+      transition = 'none';
+    } else if (transition === 'backFadeOut' && transitionTimer <= 0) {
+      state = STATE.MENU;
+      transition = 'backFadeIn';
+      transitionTimer = 0.5;
+    } else if (transition === 'backFadeIn' && transitionTimer <= 0) {
+      transition = 'none';
+    } else if (transition === 'ending') {
+      endingTimer += 1 / 60;
+      if (endingTimer >= 6.0) {
+        safeStorage.setItem('agWorld2Unlocked', 'true');
+        world2Unlocked = true;
+        currentWorld = 2;
+        state = STATE.MENU;
+        transition = 'backFadeIn';
+        transitionTimer = 0.5;
+      }
+    }
+  }
+
+  // ── Game over auto-return ──
+  if ((state === STATE.WIN || state === STATE.LOSE) && transition === 'none') {
+    gameOverReturnTimer += 1 / 60;
+    if (gameOverReturnTimer > 2.0) {
+      transition = 'backFadeOut';
+      transitionTimer = 0.5;
+    }
+  }
+
+  if (state !== STATE.PLAYING || transition === 'ending') return;
+
+  // ── Abyss rises ──
+  abyssSpeed += 0.1 / 60;
+  let speedMult = 1;
+  if (level <= 3 && pulseChargeActive) speedMult = 3;
+  else if (overloadActive) speedMult = 1.7;
+
+  // Pulse mode (World 2 Level 5)
+  if (currentWorld === 2 && level === 5) {
+    if (pulsePhase === 'slow') speedMult = 0.5;
+    else if (pulsePhase === 'pause1' || pulsePhase === 'pause2') speedMult = 0;
+    else if (pulsePhase === 'fast') speedMult = 3;
+    // 'transition' uses normal speedMult (1 or overload)
+  }
+  const effAbyssSpeed = abyssSpeed * speedMult;
+  abyssY -= effAbyssSpeed;
+
+  // ── Mirror abyss (level 4+) ──
+  if (level >= 4 && level !== 5 && currentWorld !== 2) {
+    mirrorAbyssY += effAbyssSpeed;
+    // Dynamic escape line: appears when gap < 20% canvas height
+    const gap = abyssY - mirrorAbyssY;
+    if (gap < H * 0.2) {
+      dynamicEscapeY = mirrorAbyssY + gap / 2;
+      escapeLineVisible = true;
+    } else {
+      escapeLineVisible = false;
+    }
+  }
+
+  // ── Player auto-rise ──
+  const inCurrent = currentWorld === 2 && level === 4 && currentPhase === 'active';
+  const playerRiseSpeed = (overloadActive ? abyssSpeed * 3 : abyssSpeed * 0.9) * (inCurrent ? 0.5 : 1);
+  player.y -= playerRiseSpeed;
+
+  // Deep current: push player downward, allow up-key resistance at 50%
+  if (inCurrent) {
+    let resist = 0;
+    if (keys['ArrowUp'] || keys['KeyW']) resist = 50; // 50 px/s resistance
+    player.y += (30 - resist) / 60; // net push: 30 px/s down
+  }
+
+  // Bottom boundary
+  if (player.y + player.h / 2 > H) {
+    player.y = H - player.h / 2;
+  }
+
+  // Check abyss collision (player bottom edge vs abyss top)
+  if (player.y + player.h / 2 >= abyssY) {
+    checkHighScore();
+    state = STATE.LOSE;
+    spawnParticles(player.x, player.y, '#ff2222', 50);
+    shakeDur = 20;
+    return;
+  }
+
+  // Check mirror abyss collision (player top edge vs mirror abyss bottom)
+  if (level >= 4 && level !== 5 && player.y - player.h / 2 <= mirrorAbyssY) {
+    checkHighScore();
+    state = STATE.LOSE;
+    spawnParticles(player.x, player.y, '#cc22ff', 50);
+    shakeDur = 20;
+    return;
+  }
+
+  // ── Check escape ──
+  const canEscape = (level === 4 && currentWorld === 1)
+    ? (escapeLineVisible && player.y - player.h / 2 <= dynamicEscapeY)
+    : player.y - player.h / 2 <= escapeY;
+  if (canEscape) {
+    // Level up: score bonus, reset positions, reset speed
+    score += 100;
+    level++;
+    player.x = W / 2;
+    player.y = H - 80;
+    player.vx = 0;
+    abyssY = H;
+    abyssSpeed = baseAbyssSpeed;
+    overloadActive = false;
+    freezeTimer = 0;
+    stunTimer = 0;
+    energyConsumedThisOverload = 0;
+    levelUpTimer = 2;
+    fragments = [];
+    debris = [];
+    jellyfish = [];
+    jellyfishSpawnTimer = 0;
+    vents = [];
+    currentPhase = 'cooldown';
+    currentTimer = 10;
+
+    // Storm starts immediately on level 2
+    if (level === 2) {
+      stormPhase = 'warning';
+      stormTimer = 2;
+      stormDirection = Math.random() < 0.5 ? 1 : -1;
+    }
+
+    // Vortex cycle starts on level 3
+    if (level === 3) {
+      vortices = [];
+      vortexPhase = 'gap';
+      vortexSpawnTimer = 0;
+    }
+
+    // Mirror abyss starts on level 4
+    if (level === 4) {
+      mirrorAbyssY = 0;
+      pulseWarningActive = false;
+      pulseChargeActive = false;
+      // World 2 Level 4: deep current starts in 2s
+      if (currentWorld === 2) {
+        currentPhase = 'cooldown';
+        currentTimer = 2;
+      }
+    }
+
+    // Level 5: World 1 = canvas flip, World 2 = pulse mode
+    if (level === 5) {
+      if (currentWorld === 1) {
+        abyssY = H;
+        mirrorAbyssY = 0;
+        escapeLineVisible = false;
+        pulseWarningActive = false;
+        pulseChargeActive = false;
+      } else {
+        // World 2: normal abyss, pulse mode
+        pulsePhase = 'transition';
+        pulseTimer = 2;
+      }
+    }
+
+    // Beat level 5: unlock World 2 and trigger ending cinematic
+    if (level === 6) {
+      checkHighScore();
+      spawnParticles(player.x, player.y, '#00ff88', 60);
+      if (currentWorld === 1) {
+        transition = 'ending';
+        endingTimer = 0;
+        state = STATE.PLAYING; // keep playing state for rendering
+      } else {
+        safeStorage.setItem('agWorld2Unlocked', 'true');
+        world2Unlocked = true;
+        returnToMenu();
+      }
+      return;
+    }
+
+    spawnParticles(player.x, player.y, '#00ff88', 60);
+    return;
+  }
+
+  // ── Player movement ──
+  let accel = overloadActive ? player.accel * 1.15 : player.accel;
+  const maxVx = overloadActive ? player.maxVx * 1.1 : player.maxVx;
+  const friction = overloadActive ? 0.96 : player.friction;
+
+  // Storm resistance: controls halved
+  if (stormPhase === 'active') accel *= 0.5;
+
+  // Stunned: no control
+  if (stunTimer <= 0) {
+    if (keys['ArrowLeft'] || keys['KeyA']) player.vx -= accel;
+    if (keys['ArrowRight'] || keys['KeyD']) player.vx += accel;
+  }
+
+  player.vx *= friction;
+  player.vx = clamp(player.vx, -maxVx, maxVx);
+
+  // Vortex slow
+  if (vortices.length > 0) {
+    for (let v of vortices) {
+      const dx = player.x - v.x;
+      const dy = player.y - v.y;
+      if (Math.sqrt(dx * dx + dy * dy) < 80) {
+        player.vx *= 0.3;
+        break;
+      }
+    }
+  }
+
+  player.x += player.vx;
+
+  // Storm wind
+  if (stormPhase === 'active') {
+    player.x += stormDirection * 80 / 60;
+  }
+
+  // Boundary
+  if (player.x < player.w / 2) { player.x = player.w / 2; player.vx *= -0.3; }
+  if (player.x > W - player.w / 2) { player.x = W - player.w / 2; player.vx *= -0.3; }
+
+  // ── Spawn collectibles ──
+  // Fragments: rate increases as abyss rises (more urgent)
+  const abyssRatio = (H - abyssY) / H; // 0=bottom, 1=top
+  const fragChance = 0.015 + abyssRatio * 0.025;
+  if (Math.random() < fragChance) spawnFragment();
+
+  // Debris disabled in World 2 Level 2 (jellyfish replace them)
+  if (!(currentWorld === 2 && level === 2)) {
+    const debrisChance = 0.008 + abyssRatio * 0.012;
+    if (Math.random() < debrisChance) spawnDebris();
+  }
+
+  // ── Update fragments ──
+  for (let f of fragments) {
+    f.x += f.vx;
+    let fvy = f.vy;
+    for (let v of vortices) {
+      const dx = f.x - v.x;
+      const dy = f.y - v.y;
+      if (Math.sqrt(dx * dx + dy * dy) < 80) { fvy *= 0.3; break; }
+    }
+    f.y += fvy;
+    if (stormPhase === 'active') {
+      f.x += stormDirection * 80 / 60;
+    }
+    if (inCurrent) f.y += 30 / 60; // deep current push
+    f.pulse += 0.08;
+  }
+
+  // ── Update debris ──
+  for (let d of debris) {
+    d.x += d.vx;
+    let dvy = d.vy;
+    for (let v of vortices) {
+      const dx = d.x - v.x;
+      const dy = d.y - v.y;
+      if (Math.sqrt(dx * dx + dy * dy) < 80) { dvy *= 0.3; break; }
+    }
+    d.y += dvy;
+    if (stormPhase === 'active') {
+      d.x += stormDirection * 80 / 60;
+    }
+    if (inCurrent) d.y += 30 / 60; // deep current push
+    d.rot += d.rotSpeed;
+  }
+
+  // ── Collision: player vs fragments ──
+  const playerColR = 24; // generous hit radius matching ship visuals
+  for (let i = fragments.length - 1; i >= 0; i--) {
+    const f = fragments[i];
+    const dx = player.x - f.x;
+    const dy = player.y - f.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < playerColR + f.r) {
+      const points = overloadActive ? 20 : 10;
+      score += points;
+      fragsCollected++;
+      energy = Math.min(energyMax, energy + (freezeTimer > 0 ? 0 : 20));
+      if (fragsCollected % 20 === 0) {
+        abyssSpeed = baseAbyssSpeed * Math.pow(1.05, fragsCollected / 20);
+      }
+      spawnParticles(f.x, f.y, '#00ffaa', 8);
+      fragments.splice(i, 1);
+    }
+  }
+
+  // ── Collision: player vs debris ──
+  for (let i = debris.length - 1; i >= 0; i--) {
+    const d = debris[i];
+    const dx = player.x - d.x;
+    const dy = player.y - d.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < playerColR + d.r) {
+      const dmg = overloadActive ? 5 : 15;
+      player.hp -= dmg;
+      spawnParticles(d.x, d.y, '#ff6644', 12);
+      debris.splice(i, 1);
+      shakeDur = 8;
+
+      if (player.hp <= 0) {
+        player.hp = 0;
+        checkHighScore();
+        state = STATE.LOSE;
+        spawnParticles(player.x, player.y, '#ff2222', 50);
+        shakeDur = 20;
+        return;
+      }
+    }
+  }
+
+  // ── Collision: player vs jellyfish (World 2 Level 2) ──
+  for (let i = jellyfish.length - 1; i >= 0; i--) {
+    const j = jellyfish[i];
+    const jy = j.baseY + Math.sin(j.phase) * 15;
+    const dx = player.x - j.x;
+    const dy = player.y - jy;
+    // elliptical hitbox: 30x20 px
+    const ex = dx / 15, ey = dy / 10;
+    if (Math.sqrt(ex * ex + ey * ey) < playerColR / 15 + 1) {
+      const dmg = overloadActive ? 5 : 15;
+      player.hp -= dmg;
+      spawnParticles(j.x, jy, '#ff4444', 10);
+      jellyfish.splice(i, 1);
+      shakeDur = 6;
+      if (player.hp <= 0) {
+        player.hp = 0;
+        checkHighScore();
+        state = STATE.LOSE;
+        spawnParticles(player.x, player.y, '#ff2222', 50);
+        shakeDur = 20;
+        return;
+      }
+    }
+  }
+
+  // ── Collision: player vs vents (World 2 Level 3) ──
+  for (let v of vents) {
+    if (v.phase !== 'active') continue;
+    const plumeH = H * 0.55;
+    const plumeTop = H - (1.5 - v.timer) / 1.5 * plumeH;
+    if (Math.abs(player.x - v.x) < 35 && player.y + player.h / 2 >= plumeTop && player.y - player.h / 2 <= H) {
+      stunTimer = 0.5; // reset on each hit, no stacking
+      shakeDur = Math.max(shakeDur, 8);
+      spawnParticles(player.x, player.y, '#ffffcc', 10);
+    }
+  }
+
+  // ── Out of bounds cleanup ──
+  if (stormPhase === 'active') {
+    fragments = fragments.filter(f => f.y < H + 20 && f.x > -10 && f.x < W + 10);
+    debris = debris.filter(d => d.y < H + 40 && d.x > -10 && d.x < W + 10);
+  } else {
+    fragments = fragments.filter(f => f.y < H + 20 && f.x > -30 && f.x < W + 30);
+    debris = debris.filter(d => d.y < H + 40 && d.x > -40 && d.x < W + 40);
+  }
+
+  // ── Freeze timer ──
+  if (freezeTimer > 0) freezeTimer -= 1 / 60;
+  if (stunTimer > 0) stunTimer -= 1 / 60;
+
+  // ── Level up timer ──
+  if (levelUpTimer > 0) levelUpTimer -= 1 / 60;
+
+  // ── Pulse warning (levels 1-3 only; level 1 requires 1+ fragment) ──
+  if (level <= 3 && !(level === 1 && fragsCollected === 0)) {
+    if (pulseChargeActive) {
+      pulseChargeTimer -= 1 / 60;
+      if (pulseChargeTimer <= 0) {
+        pulseChargeActive = false;
+        pulseWarningCooldown = 8 + Math.random() * 7;
+      }
+    } else if (pulseWarningActive) {
+      pulseWarningTimer -= 1 / 60;
+      if (pulseWarningTimer <= 0) {
+        pulseWarningActive = false;
+        pulseChargeActive = true;
+        pulseChargeTimer = 1;
+        freezeTimer = 0;
+      }
+    } else {
+      if (pulseLockoutTimer > 0) {
+        pulseLockoutTimer -= 1 / 60;
+      } else {
+        pulseWarningCooldown -= 1 / 60;
+        if (pulseWarningCooldown <= 0) {
+          pulseWarningActive = true;
+          pulseWarningTimer = 1.5;
+        }
+      }
+    }
+  }
+
+  // ── Reverse storm (level 2 only) ──
+  if (level === 2) {
+    if (stormPhase === 'cooldown') {
+      stormTimer -= 1 / 60;
+      if (stormTimer <= 0) {
+        stormPhase = 'warning';
+        stormTimer = 2;
+        stormDirection = Math.random() < 0.5 ? 1 : -1;
+      }
+    } else if (stormPhase === 'warning') {
+      stormTimer -= 1 / 60;
+      if (stormTimer <= 0) {
+        stormPhase = 'active';
+        stormTimer = 3;
+      }
+    } else if (stormPhase === 'active') {
+      stormTimer -= 1 / 60;
+      if (stormTimer <= 0) {
+        stormPhase = 'cooldown';
+        stormTimer = 2;
+      }
+    }
+  } else {
+    // Reset storm when leaving level 2
+    stormPhase = 'cooldown';
+    stormTimer = 2;
+  }
+
+  // ── Gravity vortex (level 3 only) ──
+  if (level === 3) {
+    if (vortexPhase === 'gap') {
+      vortexSpawnTimer -= 1 / 60;
+      if (vortexSpawnTimer <= 0) {
+        spawnVortices();
+        vortexPhase = 'active';
+        vortexSpawnTimer = 8;
+      }
+    } else {
+      vortexSpawnTimer -= 1 / 60;
+      if (vortexSpawnTimer <= 0) {
+        vortices = [];
+        vortexPhase = 'gap';
+        vortexSpawnTimer = 4;
+      }
+    }
+  } else {
+    vortices = [];
+    vortexPhase = 'gap';
+    vortexSpawnTimer = 0;
+  }
+
+  // ── Jellyfish (World 2 Level 2 only) ──
+  if (currentWorld === 2 && level === 2) {
+    jellyfishSpawnTimer -= 1 / 60;
+    if (jellyfishSpawnTimer <= 0 && jellyfish.length < JELLYFISH_MAX) {
+      const fromLeft = Math.random() < 0.5;
+      jellyfish.push({
+        x: fromLeft ? -20 : W + 20,
+        baseY: 100 + Math.random() * (H - 200),
+        dir: fromLeft ? 1 : -1,
+        phase: Math.random() * Math.PI * 2,
+      });
+      jellyfishSpawnTimer = JELLYFISH_SPAWN_INTERVAL;
+    }
+    for (let j of jellyfish) {
+      j.x += j.dir * JELLYFISH_SPEED / 60;
+      j.phase += Math.PI / 60; // period 2s: 2π/2 = π rad/s
+    }
+    jellyfish = jellyfish.filter(j => j.x > -40 && j.x < W + 40);
+  } else {
+    jellyfish = [];
+    jellyfishSpawnTimer = 0;
+  }
+
+  // ── Hydrothermal vents (World 2 Level 3) ──
+  if (currentWorld === 2 && level === 3) {
+    ventSpawnTimer -= 1 / 60;
+    if (ventSpawnTimer <= 0) {
+      const count = 2 + Math.floor(Math.random() * 2); // 2-3 vents
+      const usedX = [];
+      for (let i = 0; i < count; i++) {
+        let vx;
+        do {
+          vx = 60 + Math.random() * (W - 120);
+        } while (usedX.some(ux => Math.abs(ux - vx) < 60));
+        usedX.push(vx);
+        vents.push({
+          x: vx,
+          phase: 'warning',
+          timer: 1.0,
+        });
+      }
+      ventSpawnTimer = 4 + Math.random() * 3; // 4-7s
+    }
+    for (let v of vents) {
+      v.timer -= 1 / 60;
+      if (v.phase === 'warning' && v.timer <= 0) {
+        v.phase = 'active';
+        v.timer = 1.5;
+      }
+    }
+    vents = vents.filter(v => v.phase !== 'active' || v.timer > 0);
+  } else {
+    vents = [];
+  }
+
+  // ── Deep current (World 2 Level 4) ──
+  if (currentWorld === 2 && level === 4) {
+    currentTimer -= 1 / 60;
+    if (currentPhase === 'cooldown' && currentTimer <= 0) {
+      currentPhase = 'warning';
+      currentTimer = 2;
+    } else if (currentPhase === 'warning' && currentTimer <= 0) {
+      currentPhase = 'active';
+      currentTimer = 1.5;
+    } else if (currentPhase === 'active' && currentTimer <= 0) {
+      currentPhase = 'cooldown';
+      currentTimer = 10;
+    }
+  } else {
+    currentPhase = 'cooldown';
+    currentTimer = 10;
+  }
+
+  // ── Pulse mode (World 2 Level 5) ──
+  if (currentWorld === 2 && level === 5) {
+    const prevPhase = pulsePhase;
+    pulseTimer -= 1 / 60;
+    if (pulsePhase === 'transition' && pulseTimer <= 0) {
+      pulsePhase = 'slow';
+      pulseTimer = 2;
+    } else if (pulsePhase === 'slow' && pulseTimer <= 0) {
+      pulsePhase = 'pause1';
+      pulseTimer = 0.5;
+    } else if (pulsePhase === 'pause1' && pulseTimer <= 0) {
+      pulsePhase = 'fast';
+      pulseTimer = 1.5;
+    } else if (pulsePhase === 'fast' && pulseTimer <= 0) {
+      pulsePhase = 'pause2';
+      pulseTimer = 0.5;
+    } else if (pulsePhase === 'pause2' && pulseTimer <= 0) {
+      pulsePhase = 'slow';
+      pulseTimer = 2;
+    }
+    if (pulsePhase !== prevPhase) shakeDur = Math.max(shakeDur, 6);
+  } else {
+    pulsePhase = 'transition';
+    pulseTimer = 2;
+  }
+
+  // ── Overload: drain energy ──
+  if (overloadActive) {
+    const drain = 25 / 60;
+    energy -= drain;
+    energyConsumedThisOverload += drain;
+    if (energy <= 0) {
+      energy = 0;
+      overloadActive = false;
+      if (!pulseChargeActive) {
+        freezeTimer = Math.min(3, Math.floor(energyConsumedThisOverload / 10) * 0.5);
+      }
+      spawnParticles(player.x, player.y, '#88aaff', 20);
+    }
+  }
+
+  // ── Particles ──
+  for (let p of particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.life--;
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  // ── Vortices rotation ──
+  for (let v of vortices) {
+    v.angle += v.rotSpeed;
+  }
+
+  // ── Shake ──
+  if (shakeDur > 0) shakeDur--;
+}
+
+// ── Render ──
+function drawStars() {
+  for (let s of stars) {
+    s.twinkle += 0.02;
+    const alpha = 0.3 + Math.sin(s.twinkle) * 0.3;
+    ctx.fillStyle = `rgba(180,210,255,${alpha})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawBubbles() {
+  for (let b of bubbles) {
+    b.y -= b.speed;
+    b.wobble += 0.01;
+    b.x += Math.sin(b.wobble) * 0.3;
+    if (b.y < -10) { b.y = H + 10; b.x = Math.random() * W; }
+    ctx.strokeStyle = `rgba(180,220,255,${b.alpha})`;
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.stroke();
+    // tiny highlight
+    ctx.fillStyle = `rgba(255,255,255,${b.alpha * 0.6})`;
+    ctx.beginPath();
+    ctx.arc(b.x - b.r * 0.3, b.y - b.r * 0.3, b.r * 0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawMirrorAbyss() {
+  if (level < 4 || level === 5 || currentWorld === 2) return;
+  ctx.save();
+  const clipBot = mirrorAbyssY; // bottom edge of the top abyss
+  const w2 = currentWorld === 2;
+
+  // Glow below mirror abyss
+  const glowGrad = ctx.createLinearGradient(0, clipBot - 10, 0, clipBot + 30);
+  if (w2) {
+    glowGrad.addColorStop(0, 'rgba(0, 200, 100, 0.7)');
+    glowGrad.addColorStop(0.5, 'rgba(0, 140, 70, 0.35)');
+    glowGrad.addColorStop(1, 'rgba(0, 60, 30, 0)');
+  } else {
+    glowGrad.addColorStop(0, 'rgba(140, 20, 200, 0.8)');
+    glowGrad.addColorStop(0.5, 'rgba(100, 10, 160, 0.4)');
+    glowGrad.addColorStop(1, 'rgba(60, 0, 100, 0)');
+  }
+  ctx.fillStyle = glowGrad;
+  ctx.fillRect(0, clipBot - 10, W, 40);
+
+  // Mirror abyss body (from top to clipBot)
+  const abyssGrad = ctx.createLinearGradient(0, 0, 0, clipBot);
+  if (w2) {
+    abyssGrad.addColorStop(0, 'rgba(0, 10, 5, 0.85)');
+    abyssGrad.addColorStop(0.7, 'rgba(0, 30, 15, 0.8)');
+    abyssGrad.addColorStop(1, 'rgba(0, 80, 40, 0.7)');
+  } else {
+    abyssGrad.addColorStop(0, '#0d0020');
+    abyssGrad.addColorStop(0.7, '#330055');
+    abyssGrad.addColorStop(1, '#8822bb');
+  }
+  ctx.fillStyle = abyssGrad;
+
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(W, 0);
+  ctx.lineTo(W, clipBot);
+  const segW = 40;
+  for (let x = W; x >= 0; x -= segW) {
+    const jitter = Math.sin(x * 0.15 + Date.now() * 0.003) * 8 +
+                   Math.sin(x * 0.3 + Date.now() * 0.005) * 5;
+    ctx.lineTo(x, clipBot - jitter);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // Dark tendrils
+  ctx.strokeStyle = w2 ? 'rgba(0, 200, 100, 0.3)' : 'rgba(160, 80, 220, 0.4)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 5; i++) {
+    const cx = (i * 89 + 21) % W;
+    const cy = clipBot - 20 - Math.sin(Date.now() * 0.002 + i) * 15;
+    ctx.beginPath();
+    ctx.moveTo(cx, clipBot - 3);
+    ctx.lineTo(cx + Math.sin(i * 2.1) * 12, cy);
+    ctx.lineTo(cx - 4 + Math.cos(i * 1.5) * 8, cy - 20);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawPlayer() {
+  ctx.save();
+  ctx.translate(player.x, player.y);
+
+  if (currentWorld === 2) {
+    // Deep-sea probe: white oval + searchlight cone
+    const swingAngle = player.vx * 0.12; // light swings with movement
+
+    // Searchlight cone (behind the probe, pointing downward)
+    ctx.save();
+    ctx.rotate(swingAngle);
+    const lightLen = 55;
+    const lightGrad = ctx.createLinearGradient(0, 15, 0, 15 + lightLen);
+    lightGrad.addColorStop(0, 'rgba(255, 255, 200, 0.35)');
+    lightGrad.addColorStop(0.5, 'rgba(255, 255, 180, 0.15)');
+    lightGrad.addColorStop(1, 'rgba(255, 255, 150, 0)');
+    ctx.fillStyle = lightGrad;
+    ctx.beginPath();
+    ctx.moveTo(-12, 15);
+    ctx.lineTo(12, 15);
+    ctx.lineTo(30, 15 + lightLen);
+    ctx.lineTo(-30, 15 + lightLen);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Thruster glow (bottom)
+    const thrusterGlow = ctx.createRadialGradient(0, 18, 2, 0, 22, 14);
+    thrusterGlow.addColorStop(0, 'rgba(180, 220, 255, 0.6)');
+    thrusterGlow.addColorStop(1, 'rgba(100, 160, 220, 0)');
+    ctx.fillStyle = thrusterGlow;
+    ctx.beginPath();
+    ctx.arc(0, 18, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Hull: white oval
+    const hullGrad = ctx.createLinearGradient(0, -18, 0, 18);
+    hullGrad.addColorStop(0, '#e8e8f0');
+    hullGrad.addColorStop(0.5, '#c8ccd8');
+    hullGrad.addColorStop(1, '#8890a0');
+    ctx.fillStyle = hullGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 16, 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#66707a';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Viewport (dark circle at upper part)
+    ctx.fillStyle = '#1a2a3a';
+    ctx.beginPath();
+    ctx.arc(0, -8, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#445566';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Viewport reflection
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    ctx.beginPath();
+    ctx.arc(-2, -10, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Side fins
+    ctx.fillStyle = '#a0a8b4';
+    ctx.beginPath();
+    ctx.moveTo(-16, 2);
+    ctx.lineTo(-24, 8);
+    ctx.lineTo(-14, 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(16, 2);
+    ctx.lineTo(24, 8);
+    ctx.lineTo(14, 10);
+    ctx.closePath();
+    ctx.fill();
+
+    // Overload effect
+    if (overloadActive) {
+      const olGlow = ctx.createRadialGradient(0, 18, 4, 0, 20, 24);
+      olGlow.addColorStop(0, 'rgba(255, 255, 200, 0.8)');
+      olGlow.addColorStop(0.5, 'rgba(200, 240, 255, 0.4)');
+      olGlow.addColorStop(1, 'rgba(100, 200, 255, 0)');
+      ctx.fillStyle = olGlow;
+      ctx.beginPath();
+      ctx.arc(0, 18, 24, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Stun flash: white overlay blinking
+    if (stunTimer > 0) {
+      const flash = Math.sin(stunTimer * 25) * 0.3 + 0.5;
+      ctx.fillStyle = `rgba(255,255,255,${flash})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 17, 21, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Engine glow
+  const glowAlpha = overloadActive ? 0.7 + Math.sin(Date.now() * 0.05) * 0.3 : 0.35;
+  const glowGrad = ctx.createRadialGradient(0, 18, 4, 0, 28, 30);
+  if (overloadActive) {
+    glowGrad.addColorStop(0, 'rgba(255, 220, 50, 0.9)');
+    glowGrad.addColorStop(0.5, 'rgba(255, 120, 20, 0.5)');
+    glowGrad.addColorStop(1, 'rgba(255, 60, 0, 0)');
+  } else {
+    glowGrad.addColorStop(0, 'rgba(100, 200, 255, 0.7)');
+    glowGrad.addColorStop(0.5, 'rgba(50, 120, 255, 0.4)');
+    glowGrad.addColorStop(1, 'rgba(20, 60, 180, 0)');
+  }
+  ctx.fillStyle = glowGrad;
+  ctx.beginPath();
+  ctx.arc(0, 18, 28, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Hull
+  const hullGrad = ctx.createLinearGradient(0, -25, 0, 20);
+  if (overloadActive) {
+    hullGrad.addColorStop(0, '#ffe8a0');
+    hullGrad.addColorStop(0.5, '#ffaa30');
+    hullGrad.addColorStop(1, '#cc5500');
+  } else {
+    hullGrad.addColorStop(0, '#c0e0ff');
+    hullGrad.addColorStop(0.5, '#5090cc');
+    hullGrad.addColorStop(1, '#1a3a60');
+  }
+  ctx.fillStyle = hullGrad;
+  ctx.beginPath();
+  ctx.moveTo(0, -25);
+  ctx.lineTo(18, 10);
+  ctx.lineTo(12, 16);
+  ctx.lineTo(-12, 16);
+  ctx.lineTo(-18, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = overloadActive ? '#ffcc44' : '#80c0ff';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Cockpit
+  ctx.fillStyle = overloadActive ? '#ffffff' : '#d0f0ff';
+  ctx.beginPath();
+  ctx.ellipse(0, -6, 7, 10, 0, 0, Math.PI * 2);
+
+  // Wing fins
+  ctx.fillStyle = overloadActive ? '#ff8830' : '#3060a0';
+  ctx.beginPath();
+  ctx.moveTo(-14, 8);
+  ctx.lineTo(-22, 18);
+  ctx.lineTo(-10, 14);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(14, 8);
+  ctx.lineTo(22, 18);
+  ctx.lineTo(10, 14);
+  ctx.fill();
+
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawAbyss() {
+  ctx.save();
+  const clipTop = abyssY;
+  const w2 = currentWorld === 2;
+
+  // Pulse warning / charge effects
+  let pulseShake = 0;
+  let pulseFlash = 0;
+  if (pulseChargeActive) {
+    pulseFlash = pulseChargeTimer / 1;
+  } else if (pulseWarningActive) {
+    const t = pulseWarningTimer;
+    pulseFlash = Math.abs(Math.sin(t * 12)) * (t / 1.5);
+    pulseShake = Math.sin(Date.now() * 0.05) * pulseFlash * 6;
+  }
+
+  // Glow above abyss
+  const glowGrad = ctx.createLinearGradient(0, clipTop - 30, 0, clipTop + 10);
+  if (pulseChargeActive) {
+    const v = Math.floor(240 + pulseFlash * 15);
+    if (w2) {
+      glowGrad.addColorStop(0, 'rgba(0, 255, 136, 0)');
+      glowGrad.addColorStop(0.5, `rgba(0, ${Math.floor(200 + pulseFlash * 55)}, 100, ${0.5 + pulseFlash * 0.3})`);
+      glowGrad.addColorStop(1, `rgba(0, 180, 80, 0.9)`);
+    } else {
+      glowGrad.addColorStop(0, 'rgba(255, 60, 0, 0)');
+      glowGrad.addColorStop(0.5, `rgba(${v}, 30, 0, ${0.5 + pulseFlash * 0.3})`);
+      glowGrad.addColorStop(1, `rgba(${v}, 0, 0, 0.9)`);
+    }
+  } else if (pulseWarningActive) {
+    const v = Math.floor(200 + pulseFlash * 55);
+    if (w2) {
+      glowGrad.addColorStop(0, 'rgba(0, 200, 100, 0)');
+      glowGrad.addColorStop(0.5, `rgba(0, 180, 80, ${0.4 + pulseFlash * 0.4})`);
+      glowGrad.addColorStop(1, `rgba(0, 120, 50, ${0.8 + pulseFlash * 0.2})`);
+    } else {
+      glowGrad.addColorStop(0, 'rgba(255, 0, 0, 0)');
+      glowGrad.addColorStop(0.5, `rgba(${v}, 10, 0, ${0.4 + pulseFlash * 0.4})`);
+      glowGrad.addColorStop(1, `rgba(${v}, 0, 0, ${0.8 + pulseFlash * 0.2})`);
+    }
+  } else {
+    if (w2) {
+      const pp = (currentWorld === 2 && level === 5) ? pulsePhase : null;
+      if (pp === 'pause1' || pp === 'pause2') {
+        // Minimal dark line
+        glowGrad.addColorStop(0, 'rgba(0, 30, 15, 0)');
+        glowGrad.addColorStop(0.5, 'rgba(0, 40, 20, 0.1)');
+        glowGrad.addColorStop(1, 'rgba(0, 30, 15, 0.2)');
+      } else if (pp === 'fast') {
+        // Bright red pulse
+        glowGrad.addColorStop(0, 'rgba(255, 40, 20, 0)');
+        glowGrad.addColorStop(0.5, 'rgba(255, 30, 10, 0.5)');
+        glowGrad.addColorStop(1, 'rgba(200, 10, 0, 0.8)');
+      } else {
+        // Slow/transition: dark green breathing
+        const breathe = pp === 'slow' ? 0.7 + Math.sin(pulseTimer * 2.5) * 0.3 : 1;
+        glowGrad.addColorStop(0, 'rgba(0, 255, 136, 0)');
+        glowGrad.addColorStop(0.5, `rgba(0, 220, 110, ${0.35 * breathe})`);
+        glowGrad.addColorStop(1, `rgba(0, 140, 70, ${0.6 * breathe})`);
+      }
+    } else {
+      glowGrad.addColorStop(0, 'rgba(255, 30, 0, 0)');
+      glowGrad.addColorStop(0.5, 'rgba(255, 40, 0, 0.4)');
+      glowGrad.addColorStop(1, 'rgba(200, 10, 0, 0.8)');
+    }
+  }
+  ctx.fillStyle = glowGrad;
+  ctx.fillRect(0, clipTop - 30, W, 40);
+
+  // Abyss body
+  const abyssGrad = ctx.createLinearGradient(0, clipTop, 0, H);
+  if (pulseChargeActive) {
+    const v = Math.floor(240 + pulseFlash * 15);
+    if (w2) {
+      abyssGrad.addColorStop(0, 'rgba(0, 60, 30, 0.85)');
+      abyssGrad.addColorStop(0.3, 'rgba(0, 30, 15, 0.85)');
+      abyssGrad.addColorStop(1, 'rgba(0, 8, 4, 0.9)');
+    } else {
+      abyssGrad.addColorStop(0, `rgb(${v}, 30, 0)`);
+      abyssGrad.addColorStop(0.3, '#992200');
+      abyssGrad.addColorStop(1, '#220000');
+    }
+  } else if (pulseWarningActive) {
+    const v = Math.floor(200 + pulseFlash * 55);
+    if (w2) {
+      abyssGrad.addColorStop(0, 'rgba(0, 50, 25, 0.85)');
+      abyssGrad.addColorStop(0.3, 'rgba(0, 25, 12, 0.85)');
+      abyssGrad.addColorStop(1, 'rgba(0, 8, 4, 0.9)');
+    } else {
+      abyssGrad.addColorStop(0, `rgb(${v}, 20, 0)`);
+      abyssGrad.addColorStop(0.3, '#881100');
+      abyssGrad.addColorStop(1, '#220000');
+    }
+  } else {
+    if (w2) {
+      const pp = (currentWorld === 2 && level === 5) ? pulsePhase : null;
+      if (pp === 'pause1' || pp === 'pause2') {
+        abyssGrad.addColorStop(0, 'rgba(0, 20, 10, 0.6)');
+        abyssGrad.addColorStop(0.3, 'rgba(0, 15, 8, 0.7)');
+        abyssGrad.addColorStop(1, 'rgba(0, 5, 3, 0.85)');
+      } else if (pp === 'fast') {
+        abyssGrad.addColorStop(0, 'rgba(180, 20, 10, 0.85)');
+        abyssGrad.addColorStop(0.3, 'rgba(100, 10, 5, 0.85)');
+        abyssGrad.addColorStop(1, 'rgba(30, 0, 0, 0.9)');
+      } else {
+        const breathe = pp === 'slow' ? 0.7 + Math.sin(pulseTimer * 2.5) * 0.3 : 1;
+        abyssGrad.addColorStop(0, `rgba(0, ${Math.floor(80 * breathe)}, ${Math.floor(40 * breathe)}, ${0.8 * breathe})`);
+        abyssGrad.addColorStop(0.3, `rgba(0, ${Math.floor(40 * breathe)}, ${Math.floor(20 * breathe)}, ${0.85 * breathe})`);
+        abyssGrad.addColorStop(1, `rgba(0, ${Math.floor(10 * breathe)}, ${Math.floor(5 * breathe)}, 0.9)`);
+      }
+    } else {
+      abyssGrad.addColorStop(0, '#cc2200');
+      abyssGrad.addColorStop(0.3, '#881100');
+      abyssGrad.addColorStop(1, '#220000');
+    }
+  }
+  ctx.fillStyle = abyssGrad;
+
+  ctx.beginPath();
+  ctx.moveTo(0, clipTop);
+  const segW = 40;
+  for (let x = 0; x <= W; x += segW) {
+    const jitter = Math.sin(x * 0.15 + Date.now() * 0.003) * 8 +
+                   Math.sin(x * 0.3 + Date.now() * 0.005) * 5;
+    ctx.lineTo(x + pulseShake * Math.sin(x * 0.2), clipTop + jitter);
+  }
+  ctx.lineTo(W, H);
+  ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fill();
+
+  // Cracks
+  let crackColor;
+  if (pulseChargeActive) {
+    crackColor = w2
+      ? `rgba(0, 255, 136, ${0.5 + pulseFlash * 0.3})`
+      : `rgba(255, ${Math.floor(100 + pulseFlash * 60)}, 10, ${0.6 + pulseFlash * 0.2})`;
+  } else if (pulseWarningActive) {
+    crackColor = w2
+      ? `rgba(0, 220, 110, ${0.45 + pulseFlash * 0.3})`
+      : `rgba(255, ${Math.floor(80 + pulseFlash * 100)}, 10, ${0.5 + pulseFlash * 0.3})`;
+  } else {
+    if (w2) {
+      const pp = (currentWorld === 2 && level === 5) ? pulsePhase : null;
+      if (pp === 'pause1' || pp === 'pause2') {
+        crackColor = 'rgba(0, 20, 10, 0.1)';
+      } else if (pp === 'fast') {
+        crackColor = `rgba(255, ${40 + Math.floor(Math.sin(pulseTimer * 15) * 40)}, 20, ${0.5 + Math.sin(pulseTimer * 12) * 0.3})`;
+      } else {
+        const breathe = pp === 'slow' ? 0.5 + Math.sin(pulseTimer * 2.5) * 0.3 : 0.6;
+        crackColor = `rgba(0, 255, 136, ${0.2 + breathe * 0.3})`;
+      }
+    } else {
+      crackColor = 'rgba(255, 180, 30, 0.5)';
+    }
+  }
+  ctx.strokeStyle = crackColor;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    const cx = (i * 73 + 37) % W;
+    const cy = clipTop + 30 + Math.sin(Date.now() * 0.002 + i) * 20;
+    ctx.beginPath();
+    ctx.moveTo(cx + pulseShake * 0.5, clipTop + 5);
+    ctx.lineTo(cx + Math.sin(i * 2.3) * 15 + pulseShake * 0.7, cy);
+    ctx.lineTo(cx - 5 + Math.cos(i * 1.7) * 10 + pulseShake * 0.3, cy + 25);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawEscapeLine() {
+  const flicker = Math.sin(Date.now() * 0.005) * 0.3 + 0.7;
+
+  // Golden glow
+  const glowGrad = ctx.createLinearGradient(0, escapeY - 12, 0, escapeY + 12);
+  glowGrad.addColorStop(0, 'rgba(255, 200, 30, 0)');
+  glowGrad.addColorStop(0.5, `rgba(255, 200, 30, ${flicker * 0.4})`);
+  glowGrad.addColorStop(1, 'rgba(255, 200, 30, 0)');
+  ctx.fillStyle = glowGrad;
+  ctx.fillRect(0, escapeY - 12, W, 24);
+
+  // Golden line
+  ctx.strokeStyle = `rgba(255, 200, 50, ${flicker})`;
+  ctx.lineWidth = 2.5;
+  ctx.setLineDash([18, 8]);
+  ctx.lineDashOffset = -Date.now() * 0.03;
+  ctx.beginPath();
+  ctx.moveTo(0, escapeY);
+  ctx.lineTo(W, escapeY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+
+  // "下一关" label
+  ctx.fillStyle = `rgba(255, 215, 0, ${flicker})`;
+  ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('✦ 下一关 ✦', W / 2, escapeY - 14);
+  ctx.textAlign = 'start';
+}
+
+function drawDynamicEscapeLine() {
+  if (!escapeLineVisible) return;
+  const ey = dynamicEscapeY;
+  const pulse = Math.sin(Date.now() * 0.008) * 0.5 + 0.5;
+
+  // Outer glow
+  const glowGrad = ctx.createLinearGradient(0, ey - 16, 0, ey + 16);
+  glowGrad.addColorStop(0, 'rgba(255, 200, 30, 0)');
+  glowGrad.addColorStop(0.5, `rgba(255, 220, 40, ${0.3 + pulse * 0.4})`);
+  glowGrad.addColorStop(1, 'rgba(255, 200, 30, 0)');
+  ctx.fillStyle = glowGrad;
+  ctx.fillRect(0, ey - 16, W, 32);
+
+  // Pulsing line
+  ctx.strokeStyle = `rgba(255, 215, 40, ${0.6 + pulse * 0.4})`;
+  ctx.lineWidth = 3;
+  ctx.setLineDash([20, 8]);
+  ctx.lineDashOffset = -Date.now() * 0.04;
+  ctx.beginPath();
+  ctx.moveTo(0, ey);
+  ctx.lineTo(W, ey);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+
+  // Label
+  ctx.fillStyle = `rgba(255, 230, 50, ${0.7 + pulse * 0.3})`;
+  ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('✦ 逃生出口 ✦', W / 2, ey - 16);
+  ctx.textAlign = 'start';
+}
+
+function drawDangerWarning() {
+  if (level < 4 || level === 5 || currentWorld === 2 || escapeLineVisible) return;
+  const gap = abyssY - mirrorAbyssY;
+  if (gap >= H * 0.3) return;
+
+  // dangerRatio: 1 at gap=H*0.2, 0 at gap=H*0.3
+  const dangerRatio = (H * 0.3 - gap) / (H * 0.1);
+  const freq = 3 + dangerRatio * 10; // flashes faster as gap narrows
+  const alpha = 0.15 + Math.abs(Math.sin(Date.now() * 0.001 * freq)) * dangerRatio * 0.35;
+
+  // Top and bottom edge glow
+  const edgeH = 30;
+  const gradTop = ctx.createLinearGradient(0, 0, 0, edgeH);
+  gradTop.addColorStop(0, `rgba(255, 20, 0, ${alpha})`);
+  gradTop.addColorStop(1, 'rgba(255, 20, 0, 0)');
+  ctx.fillStyle = gradTop;
+  ctx.fillRect(0, 0, W, edgeH);
+
+  const gradBot = ctx.createLinearGradient(0, H - edgeH, 0, H);
+  gradBot.addColorStop(0, 'rgba(255, 20, 0, 0)');
+  gradBot.addColorStop(1, `rgba(255, 20, 0, ${alpha})`);
+  ctx.fillStyle = gradBot;
+  ctx.fillRect(0, H - edgeH, W, edgeH);
+}
+
+function drawFragment(f) {
+  if (currentWorld === 2) {
+    // Deep sea firefly: glowing light-blue dot with pulse
+    const pulse = 0.4 + Math.sin(f.pulse) * 0.3;
+    const g1 = ctx.createRadialGradient(f.x, f.y, f.r * 0.2, f.x, f.y, f.r * 3);
+    g1.addColorStop(0, `rgba(200, 230, 255, ${pulse})`);
+    g1.addColorStop(0.4, `rgba(140, 200, 255, ${pulse * 0.6})`);
+    g1.addColorStop(1, 'rgba(80, 160, 255, 0)');
+    ctx.fillStyle = g1;
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r * 3, 0, Math.PI * 2);
+    ctx.fill();
+    // Core
+    ctx.fillStyle = `rgba(220, 245, 255, ${pulse + 0.3})`;
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r * 0.8, 0, Math.PI * 2);
+    ctx.fill();
+    // White center
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r * 0.35, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  const glow = 0.5 + Math.sin(f.pulse) * 0.3;
+  // Outer glow
+  const g1 = ctx.createRadialGradient(f.x, f.y, f.r * 0.5, f.x, f.y, f.r * 2);
+  g1.addColorStop(0, `rgba(0, 255, 170, ${glow})`);
+  g1.addColorStop(1, 'rgba(0, 255, 170, 0)');
+  ctx.fillStyle = g1;
+  ctx.beginPath();
+  ctx.arc(f.x, f.y, f.r * 2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Core
+  ctx.fillStyle = `rgba(180, 255, 220, ${glow + 0.3})`;
+  ctx.beginPath();
+  ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Diamond shape
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(f.x, f.y - f.r * 0.7);
+  ctx.lineTo(f.x + f.r * 0.5, f.y);
+  ctx.lineTo(f.x, f.y + f.r * 0.7);
+  ctx.lineTo(f.x - f.r * 0.5, f.y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawDebrisItem(d) {
+  ctx.save();
+  ctx.translate(d.x, d.y);
+  ctx.rotate(d.rot);
+
+  if (currentWorld === 2) {
+    // Red semi-transparent jellyfish
+    const bodyW = d.r * 0.9;
+    const bodyH = d.r * 0.55;
+
+    // Bell (dome)
+    const bellGrad = ctx.createRadialGradient(0, -bodyH * 0.3, bodyW * 0.1, 0, 0, bodyW);
+    bellGrad.addColorStop(0, 'rgba(255, 100, 80, 0.6)');
+    bellGrad.addColorStop(0.6, 'rgba(200, 40, 30, 0.45)');
+    bellGrad.addColorStop(1, 'rgba(140, 20, 15, 0.25)');
+    ctx.fillStyle = bellGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, bodyW, bodyH, 0, Math.PI, 0);
+    ctx.fill();
+
+    // Bell outline
+    ctx.strokeStyle = 'rgba(255, 80, 60, 0.5)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, bodyW, bodyH, 0, Math.PI, 0);
+    ctx.stroke();
+
+    // Tentacles
+    const tentacleCount = 3 + (d.verts % 3);
+    for (let i = 0; i < tentacleCount; i++) {
+      const tx = (i - (tentacleCount - 1) / 2) * (bodyW / (tentacleCount + 1)) * 1.8;
+      const wave = Math.sin(Date.now() * 0.004 + i * 1.7 + d.rot) * 5;
+      ctx.strokeStyle = `rgba(255, 60, 40, ${0.35 + Math.sin(i) * 0.15})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(tx, bodyH * 0.3);
+      ctx.quadraticCurveTo(tx + wave, bodyH + 8, tx + wave * 1.5, bodyH + 18 + Math.abs(i - 1) * 4);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  ctx.fillStyle = '#887766';
+  ctx.strokeStyle = '#554433';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  const n = d.verts;
+  for (let i = 0; i < n; i++) {
+    const angle = (i / n) * Math.PI * 2 - Math.PI / 2;
+    const r = d.r * (0.7 + 0.3 * Math.sin(i * 2.5));
+    const vx = Math.cos(angle) * r;
+    const vy = Math.sin(angle) * r;
+    if (i === 0) ctx.moveTo(vx, vy);
+    else ctx.lineTo(vx, vy);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Danger indicator
+  ctx.fillStyle = 'rgba(255, 60, 20, 0.5)';
+  ctx.beginPath();
+  ctx.arc(0, 0, d.r * 0.35, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawJellyfish(j) {
+  const jy = j.baseY + Math.sin(j.phase) * 15;
+  ctx.save();
+  ctx.translate(j.x, jy);
+  // Face movement direction
+  if (j.dir < 0) ctx.scale(-1, 1);
+
+  // Outer glow
+  const glowGrad = ctx.createRadialGradient(0, 0, 5, 0, 0, 30);
+  glowGrad.addColorStop(0, 'rgba(255, 60, 40, 0.3)');
+  glowGrad.addColorStop(1, 'rgba(255, 30, 20, 0)');
+  ctx.fillStyle = glowGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, 30, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Bell (30x20 ellipse)
+  const bellGrad = ctx.createRadialGradient(0, -3, 3, 0, 0, 16);
+  bellGrad.addColorStop(0, 'rgba(255, 100, 80, 0.7)');
+  bellGrad.addColorStop(0.6, 'rgba(200, 40, 30, 0.5)');
+  bellGrad.addColorStop(1, 'rgba(140, 20, 15, 0.3)');
+  ctx.fillStyle = bellGrad;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 15, 10, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(255, 80, 60, 0.5)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Tentacles (3)
+  for (let i = 0; i < 3; i++) {
+    const tx = (i - 1) * 7;
+    const wave = Math.sin(j.phase * 2 + i * 1.5) * 3;
+    const len = 10 + Math.abs(i - 1) * 5;
+    ctx.strokeStyle = `rgba(255, 60, 40, 0.4)`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(tx, 8);
+    ctx.quadraticCurveTo(tx + wave, 8 + len * 0.5, tx + wave * 1.5, 8 + len);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawVent(v) {
+  ctx.save();
+
+  if (v.phase === 'warning') {
+    // Blinking yellow warning dot
+    const blink = Math.sin(v.timer * 20) * 0.5 + 0.5;
+    const glowGrad = ctx.createRadialGradient(v.x, H - 8, 2, v.x, H - 8, 14);
+    glowGrad.addColorStop(0, `rgba(255, 220, 60, ${0.5 + blink * 0.5})`);
+    glowGrad.addColorStop(1, 'rgba(255, 180, 20, 0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.arc(v.x, H - 8, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = `rgba(255, 240, 100, ${0.6 + blink * 0.4})`;
+    ctx.beginPath();
+    ctx.arc(v.x, H - 8, 4, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Active plume: semi-transparent white with pale yellow glow
+    const progress = (1.5 - v.timer) / 1.5; // 0→1
+    const plumeH = progress * H * 0.55;
+
+    // Outer pale yellow glow
+    const glowGrad = ctx.createLinearGradient(0, H, 0, H - plumeH);
+    glowGrad.addColorStop(0, 'rgba(255, 240, 200, 0.45)');
+    glowGrad.addColorStop(0.4, 'rgba(255, 250, 220, 0.2)');
+    glowGrad.addColorStop(1, 'rgba(255, 255, 240, 0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.moveTo(v.x - 20, H);
+    ctx.lineTo(v.x - 3, H - plumeH);
+    ctx.lineTo(v.x + 3, H - plumeH);
+    ctx.lineTo(v.x + 20, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // Core white column
+    const coreGrad = ctx.createLinearGradient(0, H, 0, H - plumeH * 0.8);
+    coreGrad.addColorStop(0, 'rgba(255, 255, 250, 0.6)');
+    coreGrad.addColorStop(0.5, 'rgba(255, 255, 240, 0.25)');
+    coreGrad.addColorStop(1, 'rgba(255, 255, 230, 0)');
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.moveTo(v.x - 5, H);
+    ctx.lineTo(v.x - 1, H - plumeH * 0.8);
+    ctx.lineTo(v.x + 1, H - plumeH * 0.8);
+    ctx.lineTo(v.x + 5, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // Floating particles at plume top
+    for (let i = 0; i < 3; i++) {
+      const sx = v.x + (Math.sin(v.timer * 4 + i * 2.1)) * 10;
+      const sy = H - plumeH - i * 10;
+      const sa = 0.25 - i * 0.07;
+      ctx.fillStyle = `rgba(255, 255, 220, ${sa})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3 + i * 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawCurrentIndicator() {
+  if (currentWorld !== 2 || level !== 4 || currentPhase === 'cooldown') return;
+
+  const cx = W / 2, cy = H / 2;
+  let alpha, arrowSize, pulse;
+
+  if (currentPhase === 'warning') {
+    // Pulsing downward arrow
+    pulse = Math.sin(currentTimer * 8) * 0.35 + 0.55;
+    alpha = pulse;
+    arrowSize = 50 + Math.sin(currentTimer * 12) * 8;
+  } else {
+    // Active: steady intense arrow + current lines
+    alpha = 0.8;
+    arrowSize = 60;
+  }
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Downward arrow
+  const ay = cy - arrowSize * 0.3;
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx, ay + arrowSize);
+  ctx.lineTo(cx, ay);
+  ctx.moveTo(cx - arrowSize * 0.45, ay + arrowSize * 0.5);
+  ctx.lineTo(cx, ay);
+  ctx.lineTo(cx + arrowSize * 0.45, ay + arrowSize * 0.5);
+  ctx.stroke();
+
+  // Current flow lines during active
+  if (currentPhase === 'active') {
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 6; i++) {
+      const lx = 60 + i * 70 + Math.sin(Date.now() * 0.003 + i) * 20;
+      ctx.beginPath();
+      ctx.moveTo(lx, -10);
+      ctx.lineTo(lx, H + 10);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (let p of particles) {
+    const alpha = p.life / p.maxLife;
+    ctx.fillStyle = p.color.replace(')', `, ${alpha})`).replace('rgb', 'rgba');
+    if (p.color.startsWith('#')) {
+      // Convert hex to rgba
+      const hex = p.color;
+      const rr = parseInt(hex[1]+hex[2], 16);
+      const gg = parseInt(hex[3]+hex[4], 16);
+      const bb = parseInt(hex[5]+hex[6], 16);
+      ctx.fillStyle = `rgba(${rr},${gg},${bb},${alpha})`;
+    }
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * alpha, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawHUD() {
+  // Energy bar (top center)
+  const eBarW = 200, eBarH = 12, eBarX = (W - eBarW) / 2, eBarY = 14;
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(eBarX, eBarY, eBarW, eBarH);
+  const eRatio = energy / energyMax;
+  const eGrad = ctx.createLinearGradient(eBarX, 0, eBarX + eBarW, 0);
+  eGrad.addColorStop(0, '#2266cc');
+  eGrad.addColorStop(0.5, '#44aaff');
+  eGrad.addColorStop(1, '#2266cc');
+  ctx.fillStyle = eGrad;
+  ctx.fillRect(eBarX, eBarY, eBarW * eRatio, eBarH);
+  ctx.strokeStyle = '#4466aa';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(eBarX, eBarY, eBarW, eBarH);
+  ctx.fillStyle = '#aaccff';
+  ctx.font = 'bold 11px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`能量 ${Math.floor(energy)}/${energyMax}`, W / 2, eBarY - 4);
+  ctx.textAlign = 'left';
+
+  // Score
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 16px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`分数: ${score}`, 16, 30);
+
+  // Level
+  ctx.fillStyle = '#ffd700';
+  ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`第 ${level} 关`, 16, 50);
+
+  // HP bar
+  const hpBarW = 120, hpBarH = 10, hpX = 16, hpY = 60;
+  ctx.fillStyle = '#333';
+  ctx.fillRect(hpX, hpY, hpBarW, hpBarH);
+  const hpRatio = player.hp / player.maxHp;
+  const hpColor = hpRatio > 0.5 ? '#44dd66' : hpRatio > 0.25 ? '#ddaa22' : '#dd3333';
+  ctx.fillStyle = hpColor;
+  ctx.fillRect(hpX, hpY, hpBarW * hpRatio, hpBarH);
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(hpX, hpY, hpBarW, hpBarH);
+  ctx.fillStyle = '#ccc';
+  ctx.font = '9px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`HP ${Math.ceil(player.hp)}`, hpX + hpBarW + 6, hpY + 9);
+
+  // Overload status
+  ctx.textAlign = 'right';
+  if (stunTimer > 0) {
+    const flicker = Math.sin(stunTimer * 30) * 0.3 + 0.7;
+    ctx.fillStyle = `rgba(255, 255, 200, ${flicker})`;
+    ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+    ctx.fillText(`⚠ 眩晕中... ${stunTimer.toFixed(1)}s`, W - 16, 52);
+  } else if (overloadActive) {
+    ctx.fillStyle = '#ffdd00';
+    ctx.font = 'bold 15px "Microsoft YaHei", sans-serif';
+    const remainSec = energy / 25;
+    ctx.fillText(`⚡ 超载喷射! ${remainSec.toFixed(1)}s`, W - 16, 52);
+  } else if (pulseChargeActive && energy >= 20) {
+    const pulse = Math.sin(Date.now() * 0.015) * 0.4 + 0.6;
+    ctx.fillStyle = `rgba(255, 80, 30, ${pulse})`;
+    ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+    ctx.fillText('⚠ 脉冲冲刺! [空格]超载', W - 16, 52);
+  } else if (freezeTimer > 0) {
+    ctx.fillStyle = '#88bbff';
+    ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+    ctx.fillText(`🧊 能量冻结 ${freezeTimer.toFixed(1)}s`, W - 16, 52);
+  } else if (energy >= 20) {
+    const pulse = Math.sin(Date.now() * 0.008) * 0.4 + 0.6;
+    ctx.fillStyle = `rgba(255, 220, 30, ${pulse})`;
+    ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+    ctx.fillText('[空格] 超载喷射!', W - 16, 52);
+  } else {
+    ctx.fillStyle = '#556677';
+    ctx.font = '11px "Microsoft YaHei", sans-serif';
+    ctx.fillText(`能量不足 (需≥20)`, W - 16, 52);
+  }
+
+  ctx.textAlign = 'start';
+}
+
+function drawEndingCinematic() {
+  const t = endingTimer; // 0 → 6+
+
+  if (t < 1.0) {
+    // Phase 0-1s: fade to black
+    const alpha = t / 1.0;
+    ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+    ctx.fillRect(0, 0, W, H);
+  } else if (t < 5.0) {
+    // Phase 1-5s: black screen with text
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.textAlign = 'center';
+    const lines = [
+      { text: '深渊已被征服...', time: 1.0 },
+      { text: '但引力之外，还有更深的黑暗', time: 2.0 },
+      { text: '深海迷渊，等待探索', time: 3.0 },
+    ];
+
+    for (let l of lines) {
+      if (t >= l.time) {
+        let alpha = 1;
+        if (t < l.time + 0.5) {
+          alpha = (t - l.time) / 0.5; // fade in over 0.5s
+        }
+        const y = H / 2 - 40 + (lines.indexOf(l) - 1) * 45;
+        ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+        ctx.font = 'bold 20px "Microsoft YaHei", sans-serif';
+        ctx.fillText(l.text, W / 2, y);
+      }
+    }
+    ctx.textAlign = 'start';
+  } else {
+    // Phase 5-6s: transition to deep blue
+    const alpha = (t - 5.0) / 1.0;
+    const r = Math.floor(0 * (1 - alpha));
+    const g = Math.floor(17 * alpha);
+    const b = Math.floor(34 * alpha);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function drawMenu() {
+  // Title
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 38px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('深渊逃生', W / 2, H / 2 - 100);
+
+  ctx.fillStyle = '#88aacc';
+  ctx.font = '13px "Microsoft YaHei", sans-serif';
+  ctx.fillText('ABYSS ESCAPE', W / 2, H / 2 - 70);
+
+  // ── World 1 button ──
+  const btnX = W / 2 - 120, btnW = 240, btnH = 50;
+  const btn1Y = H / 2 + 10;
+  const hover1 = mouseX >= btnX && mouseX <= btnX + btnW && mouseY >= btn1Y && mouseY <= btn1Y + btnH;
+
+  ctx.fillStyle = hover1 ? '#1a3355' : '#0d1a2d';
+  ctx.strokeStyle = hover1 ? '#4488cc' : '#335577';
+  ctx.lineWidth = 2;
+  roundRect(btnX, btn1Y, btnW, btnH, 10);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 17px "Microsoft YaHei", sans-serif';
+  ctx.fillText('反重力太空', W / 2, btn1Y + 33);
+
+  ctx.fillStyle = '#7799bb';
+  ctx.font = '11px "Microsoft YaHei", sans-serif';
+  ctx.fillText('WORLD 1 · 已解锁', W / 2, btn1Y + 18);
+
+  // ── World 2 button ──
+  const btn2Y = H / 2 + 80;
+  const hover2 = world2Unlocked && mouseX >= btnX && mouseX <= btnX + btnW && mouseY >= btn2Y && mouseY <= btn2Y + btnH;
+
+  if (world2Unlocked) {
+    ctx.fillStyle = hover2 ? '#0d2a3d' : '#0a1a2a';
+    ctx.strokeStyle = hover2 ? '#44aacc' : '#335566';
+  } else {
+    ctx.fillStyle = '#1a1a1a';
+    ctx.strokeStyle = '#333333';
+  }
+  ctx.lineWidth = 2;
+  roundRect(btnX, btn2Y, btnW, btnH, 10);
+  ctx.fill();
+  ctx.stroke();
+
+  if (world2Unlocked) {
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 17px "Microsoft YaHei", sans-serif';
+    ctx.fillText('深海迷渊', W / 2, btn2Y + 33);
+
+    ctx.fillStyle = '#88ccaa';
+    ctx.font = '11px "Microsoft YaHei", sans-serif';
+    ctx.fillText('WORLD 2 · 已解锁', W / 2, btn2Y + 18);
+  } else {
+    ctx.fillStyle = '#555555';
+    ctx.font = 'bold 17px "Microsoft YaHei", sans-serif';
+    ctx.fillText('深海迷渊', W / 2, btn2Y + 31);
+
+    ctx.fillStyle = '#444444';
+    ctx.font = '14px "Microsoft YaHei", sans-serif';
+    ctx.fillText('🔒', W / 2 - 55, btn2Y + 33);
+
+    ctx.fillStyle = '#555555';
+    ctx.font = '11px "Microsoft YaHei", sans-serif';
+    ctx.fillText('WORLD 2 · 通关世界一解锁', W / 2, btn2Y + 16);
+  }
+
+  // High score
+  ctx.fillStyle = '#aaccdd';
+  ctx.font = '13px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`最高分: ${highScore}`, W / 2, btn2Y + 75);
+
+  ctx.textAlign = 'start';
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawWinScreen() {
+  // Darken
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#00ff88';
+  ctx.font = 'bold 36px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('🚀 逃生成功!', W / 2, H / 2 - 70);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '20px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`最终得分: ${score}`, W / 2, H / 2 - 25);
+
+  // Record or game over
+  if (isNewRecord) {
+    const pulse = Math.sin(Date.now() * 0.01) * 0.5 + 0.5;
+    ctx.fillStyle = `rgba(255, 215, 0, ${0.7 + pulse * 0.3})`;
+    ctx.font = 'bold 28px "Microsoft YaHei", sans-serif';
+    ctx.fillText('🏆 新纪录!', W / 2, H / 2 + 20);
+  } else {
+    ctx.fillStyle = '#aaccee';
+    ctx.font = '18px "Microsoft YaHei", sans-serif';
+    ctx.fillText('游戏结束', W / 2, H / 2 + 20);
+  }
+
+  ctx.fillStyle = '#aaccee';
+  ctx.font = '16px "Microsoft YaHei", sans-serif';
+  ctx.fillText('点击或按 R 重新开始', W / 2, H / 2 + 60);
+
+  ctx.textAlign = 'start';
+}
+
+function drawLoseScreen() {
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#ff4444';
+  ctx.font = 'bold 36px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  const reason = player.hp <= 0 ? '飞船损毁!' : '被深渊吞噬!';
+  ctx.fillText(reason, W / 2, H / 2 - 70);
+
+  // Score
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '20px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`得分: ${score}`, W / 2, H / 2 - 25);
+
+  // Record or game over
+  if (isNewRecord) {
+    const pulse = Math.sin(Date.now() * 0.01) * 0.5 + 0.5;
+    ctx.fillStyle = `rgba(255, 215, 0, ${0.7 + pulse * 0.3})`;
+    ctx.font = 'bold 28px "Microsoft YaHei", sans-serif';
+    ctx.fillText('🏆 新纪录!', W / 2, H / 2 + 20);
+  } else {
+    ctx.fillStyle = '#aaccee';
+    ctx.font = '18px "Microsoft YaHei", sans-serif';
+    ctx.fillText('游戏结束', W / 2, H / 2 + 20);
+  }
+
+  ctx.fillStyle = '#aaccee';
+  ctx.font = '16px "Microsoft YaHei", sans-serif';
+  ctx.fillText('点击或按 R 重新开始', W / 2, H / 2 + 60);
+
+  ctx.textAlign = 'start';
+}
+
+function drawStormArrow() {
+  if (level !== 2 || stormPhase === 'cooldown') return;
+
+  let alpha;
+  if (stormPhase === 'warning') {
+    // Blink: fast flicker
+    alpha = 0.25 + Math.abs(Math.sin(stormTimer * 10)) * 0.35;
+  } else {
+    // Active: steady
+    alpha = 0.5;
+  }
+
+  const color = stormDirection === 1 ? `rgba(255, 140, 30, ${alpha})` : `rgba(60, 160, 255, ${alpha})`;
+  const cx = W / 2;
+  const cy = H / 2;
+  const arrowLen = 100;
+  const headSize = 18;
+
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+
+  // Main arrow line
+  const startX = cx - arrowLen * stormDirection;
+  const endX = cx + arrowLen * stormDirection;
+
+  ctx.beginPath();
+  ctx.moveTo(startX, cy);
+  ctx.lineTo(endX, cy);
+  ctx.stroke();
+
+  // Arrowhead
+  ctx.beginPath();
+  ctx.moveTo(endX, cy);
+  ctx.lineTo(endX - headSize * stormDirection, cy - headSize * 0.6);
+  ctx.lineTo(endX - headSize * stormDirection, cy + headSize * 0.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Chevrons along the line
+  for (let i = 0; i < 3; i++) {
+    const cx2 = cx - stormDirection * 30 + stormDirection * i * 40;
+    ctx.beginPath();
+    ctx.moveTo(cx2, cy - 14);
+    ctx.lineTo(cx2 + stormDirection * 14, cy);
+    ctx.lineTo(cx2, cy + 14);
+    ctx.stroke();
+  }
+}
+
+function drawVortex(v) {
+  // Outer glow
+  const glowGrad = ctx.createRadialGradient(v.x, v.y, v.r * 0.3, v.x, v.y, v.r * 1.3);
+  glowGrad.addColorStop(0, 'rgba(100, 20, 180, 0.5)');
+  glowGrad.addColorStop(0.6, 'rgba(60, 10, 120, 0.25)');
+  glowGrad.addColorStop(1, 'rgba(30, 0, 60, 0)');
+  ctx.fillStyle = glowGrad;
+  ctx.beginPath();
+  ctx.arc(v.x, v.y, v.r * 1.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Main sphere
+  const sphereGrad = ctx.createRadialGradient(v.x - 8, v.y - 8, v.r * 0.1, v.x, v.y, v.r);
+  sphereGrad.addColorStop(0, 'rgba(150, 60, 220, 0.55)');
+  sphereGrad.addColorStop(0.7, 'rgba(60, 15, 120, 0.35)');
+  sphereGrad.addColorStop(1, 'rgba(20, 0, 60, 0.15)');
+  ctx.fillStyle = sphereGrad;
+  ctx.beginPath();
+  ctx.arc(v.x, v.y, v.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Swirl lines
+  ctx.save();
+  ctx.translate(v.x, v.y);
+  ctx.rotate(v.angle);
+  ctx.strokeStyle = 'rgba(180, 100, 240, 0.4)';
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, v.r * 0.55, a, a + Math.PI * 0.8);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Level 5 World 1: flip entire canvas vertically
+  ctx.save();
+  if (level === 5 && currentWorld === 1) {
+    ctx.translate(0, H);
+    ctx.scale(1, -1);
+  }
+
+  // Background
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+  if (currentWorld === 2) {
+    bgGrad.addColorStop(0, '#001122');
+    bgGrad.addColorStop(0.5, '#002244');
+    bgGrad.addColorStop(1, '#003366');
+  } else {
+    bgGrad.addColorStop(0, '#020418');
+    bgGrad.addColorStop(0.5, '#0a1030');
+    bgGrad.addColorStop(1, '#0d0820');
+  }
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Screen shake
+  ctx.save();
+  if (shakeDur > 0) {
+    shakeX = (Math.random() - 0.5) * shakeDur * 0.6;
+    shakeY = (Math.random() - 0.5) * shakeDur * 0.6;
+    ctx.translate(shakeX, shakeY);
+  }
+
+  if (currentWorld === 2) drawBubbles();
+  else drawStars();
+
+  if (state === STATE.MENU) {
+    drawAbyss();
+    drawEscapeLine();
+    drawPlayer();
+  } else {
+    drawAbyss();
+    drawMirrorAbyss();
+    if (level === 4 && currentWorld === 1) drawDynamicEscapeLine();
+    else drawEscapeLine();
+    for (let f of fragments) drawFragment(f);
+    for (let d of debris) drawDebrisItem(d);
+    for (let j of jellyfish) drawJellyfish(j);
+    for (let v of vents) drawVent(v);
+    for (let v of vortices) drawVortex(v);
+    drawPlayer();
+    drawParticles();
+    drawHUD();
+  }
+
+  ctx.restore();
+
+  // Overlays (not affected by shake)
+  if (state === STATE.MENU) drawMenu();
+  if (state === STATE.WIN) drawWinScreen();
+  if (state === STATE.LOSE) drawLoseScreen();
+
+  // Level-up notification
+  if (levelUpTimer > 0) {
+    const alpha = Math.min(1, levelUpTimer / 1.5);
+    const offsetY = (2 - levelUpTimer) * 20;
+    ctx.fillStyle = `rgba(255, 215, 0, ${alpha})`;
+    ctx.font = 'bold 36px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    let levelText = `第 ${level} 关`;
+    if (currentWorld === 2 && level === 5) levelText = '深海之心';
+    ctx.fillText(levelText, W / 2, H / 2 - 40 + offsetY);
+    ctx.textAlign = 'start';
+  }
+
+  // Storm arrow
+  drawStormArrow();
+
+  // Danger warning (level 4, gap < 30%)
+  drawDangerWarning();
+
+  // Deep current indicator (World 2 Level 4)
+  drawCurrentIndicator();
+
+  // Vignette
+  const vignetteGrad = ctx.createRadialGradient(W / 2, H / 2, W * 0.55, W / 2, H / 2, W * 0.85);
+  vignetteGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  vignetteGrad.addColorStop(1, 'rgba(0,0,0,0.45)');
+  ctx.fillStyle = vignetteGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Transition overlays ──
+  if (transition === 'ending') {
+    drawEndingCinematic();
+  } else if (transition === 'fadeOut') {
+    const alpha = 1 - (transitionTimer / 0.5);
+    ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+    ctx.fillRect(0, 0, W, H);
+  } else if (transition === 'worldTitle') {
+    ctx.fillStyle = 'rgba(0,0,0,1)';
+    ctx.fillRect(0, 0, W, H);
+    const titleAlpha = transitionTimer > 1.0 ? (transitionTimer - 1.0) / 0.5 : 1 - transitionTimer / 1.0;
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(1, titleAlpha * 1.5)})`;
+    ctx.font = 'bold 42px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    const worldName = currentWorld === 1 ? '反重力太空' : '深海迷渊';
+    ctx.fillText(worldName, W / 2, H / 2);
+    ctx.textAlign = 'start';
+  } else if (transition === 'fadeIn') {
+    const alpha = transitionTimer / 0.5;
+    ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+    ctx.fillRect(0, 0, W, H);
+  } else if (transition === 'backFadeOut') {
+    const alpha = 1 - (transitionTimer / 0.5);
+    ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+    ctx.fillRect(0, 0, W, H);
+  } else if (transition === 'backFadeIn') {
+    const alpha = transitionTimer / 0.5;
+    ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  ctx.restore();
+}
+
+function startGame(world) {
+  if (world) currentWorld = world;
+  player.x = W / 2;
+  player.y = H - 80;
+  player.vx = 0;
+  player.hp = player.maxHp;
+  abyssY = H;
+  abyssSpeed = baseAbyssSpeed;
+  fragsCollected = 0;
+  level = 1;
+  levelUpTimer = 0;
+  energy = 0;
+  score = 0;
+  isNewRecord = false;
+  overloadActive = false;
+  freezeTimer = 0;
+  stunTimer = 0;
+  energyConsumedThisOverload = 0;
+  pulseWarningActive = false;
+  pulseWarningTimer = 0;
+  pulseWarningCooldown = 8 + Math.random() * 7;
+  pulseChargeActive = false;
+  pulseChargeTimer = 0;
+  pulseLockoutTimer = 15;
+  stormPhase = 'cooldown';
+  stormTimer = 2;
+  vortices = [];
+  vortexPhase = 'gap';
+  vortexSpawnTimer = 0;
+  mirrorAbyssY = 0;
+  dynamicEscapeY = 0;
+  escapeLineVisible = false;
+  fragments = [];
+  debris = [];
+  jellyfish = [];
+  jellyfishSpawnTimer = 0;
+  vents = [];
+  currentPhase = 'cooldown';
+  currentTimer = 10;
+  pulsePhase = 'transition';
+  pulseTimer = 2;
+  particles = [];
+  shakeDur = 0;
+  state = STATE.PLAYING;
+}
+
+function restart() {
+  startGame(currentWorld);
+}
+
+// ── Game loop ──
+function loop() {
+  update();
+  render();
+  requestAnimationFrame(loop);
+}
+
+loop();
+
+} // end initGame
+
+// ── Deferred start ──
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', function() { initGame(); });
+} else {
+  initGame();
+}
+</script>
+</body>
+</html>
